@@ -1,2 +1,3 @@
 Pillow
 openpyxl
+psycopg2-binary

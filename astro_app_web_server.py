@@ -14,7 +14,7 @@ os.makedirs(REPORTS_DIR, exist_ok=True)
 
 DB_PATH = os.path.join(DB_DIR, "astro_master.db")
 root_db_path = os.path.join(BASE_DIR, "astro_master.db")
-if os.path.exists(root_db_path):
+if os.path.exists(root_db_path) and not os.path.exists(DB_PATH):
     import shutil
     try:
         shutil.copy(root_db_path, DB_PATH)
@@ -27,6 +27,51 @@ sys.path.append(BASE_DIR)
 from astro_database_manager import AstroDatabaseManager
 
 db = AstroDatabaseManager(DB_PATH)
+
+# Google Sheet 24/7 Sync Config & Background Auto-Sync Thread
+GOOGLE_SHEET_CONFIG_PATH = os.path.join(BASE_DIR, "google_sheet_config.json")
+
+def get_google_sheet_config():
+    if os.path.exists(GOOGLE_SHEET_CONFIG_PATH):
+        try:
+            with open(GOOGLE_SHEET_CONFIG_PATH, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"google_sheet_url": "", "last_sync": None}
+
+def save_google_sheet_config(url):
+    cfg = get_google_sheet_config()
+    cfg["google_sheet_url"] = str(url or '').strip()
+    cfg["last_sync"] = datetime.now().isoformat()
+    try:
+        with open(GOOGLE_SHEET_CONFIG_PATH, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, indent=2)
+    except Exception as e:
+        print(f"[Google Sheet Config Error] {e}")
+
+def start_google_sheet_sync_thread():
+    import threading, time
+    def auto_sync_loop():
+        while True:
+            try:
+                cfg = get_google_sheet_config()
+                url = cfg.get("google_sheet_url")
+                if url:
+                    res = db.sync_clients_from_google_sheet_url(url)
+                    if res.get("success"):
+                        cfg["last_sync"] = datetime.now().isoformat()
+                        with open(GOOGLE_SHEET_CONFIG_PATH, 'w', encoding='utf-8') as f:
+                            json.dump(cfg, f, indent=2)
+                        print(f"[24/7 Google Sheet Sync Success] {res.get('message')}")
+                    else:
+                        print(f"[24/7 Google Sheet Sync Warning] {res.get('message')}")
+            except Exception as err:
+                print(f"[24/7 Google Sheet Sync Error] {err}")
+            time.sleep(300)
+    t = threading.Thread(target=auto_sync_loop, daemon=True)
+    t.start()
+
 
 # =============================================================================
 # 1. CLIENT MOBILE DASHBOARD HTML
@@ -835,6 +880,17 @@ ADMIN_DESKTOP_HTML = """<!DOCTYPE html>
         <input type="file" id="file-excel" accept=".csv, .xlsx, .xls" class="form-input">
       </div>
       <button class="btn-action-blue" onclick="handleImportExcel()">📥 IMPORT EXCEL / CSV CLIENT LIST</button>
+
+      <hr style="border: 0; border-top: 1px solid #334155; margin: 18px 0;">
+
+      <div class="form-group">
+        <label class="form-label">🔗 24/7 LIVE GOOGLE ONLINE SHEET SYNC</label>
+        <input type="url" id="google-sheet-url" class="form-input" placeholder="Paste Google Sheet Shared Link here (View/Edit access)...">
+        <div style="font-size: 11px; color: #94A3B8; margin-top: 4px;">
+          💡 Keep your master Excel online on Google Drive! Extra custom columns (TradingView ID, Renewal, Amount Paid) stay safely untouched.
+        </div>
+      </div>
+      <button class="btn-action-purple" style="background: linear-gradient(135deg, #10B981, #059669);" onclick="handleSyncGoogleSheet()">🔄 SAVE &amp; SYNC LIVE GOOGLE SHEET NOW</button>
     </div>
   </div>
 
@@ -876,6 +932,7 @@ ADMIN_DESKTOP_HTML = """<!DOCTYPE html>
       document.getElementById('desk-end').value = nextMonth.toISOString().split('T')[0];
 
       loadDeskClients();
+      loadGoogleSheetUrl();
     };
 
     function handleFileSelect(fileId, lblId) {
@@ -974,6 +1031,36 @@ ADMIN_DESKTOP_HTML = """<!DOCTYPE html>
       } catch(e) {
         alert('⚠️ Error uploading Astro Excel report: ' + e);
       }
+    }
+
+    async function handleSyncGoogleSheet() {
+      const url = document.getElementById('google-sheet-url').value.trim();
+      if (!url) {
+        alert('Please enter your Google Sheet shared link!');
+        return;
+      }
+      try {
+        const res = await fetch('/api/sync_google_sheet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ google_sheet_url: url })
+        });
+        const data = await res.json();
+        alert(data.message);
+        loadDeskClients();
+      } catch(e) {
+        alert('⚠️ Error syncing Google Sheet: ' + e);
+      }
+    }
+
+    async function loadGoogleSheetUrl() {
+      try {
+        const res = await fetch('/api/sync_google_sheet');
+        const data = await res.json();
+        if (data.google_sheet_url) {
+          document.getElementById('google-sheet-url').value = data.google_sheet_url;
+        }
+      } catch(e) {}
     }
 
     async function loadDeskClients() {
@@ -1098,6 +1185,14 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             with open(csv_file, 'rb') as f:
                 self.wfile.write(f.read())
+        elif path == '/api/sync_google_sheet':
+            cfg = get_google_sheet_config()
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            self.wfile.write(json.dumps(cfg).encode('utf-8'))
         elif path == '/sw.js':
             sw_path = os.path.join(BASE_DIR, "sw.js")
             if os.path.exists(sw_path):
@@ -1195,7 +1290,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
         for ws in wb.worksheets:
             rows = list(ws.iter_rows(values_only=True))
             for r in rows:
-                if not r: continue
+                if not r or not any(r): continue
                 row_vals = [str(c).strip() for c in r if c is not None]
                 row_text = " ".join(row_vals)
 
@@ -1207,57 +1302,69 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 if t_match:
                     trend_str = t_match.group(1).strip()
 
-                if len(row_vals) >= 4:
+                if len(row_vals) >= 2:
                     sym = row_vals[0].upper()
-                    time_val = row_vals[1] if len(row_vals) > 1 else ''
-                    sess_val = row_vals[2] if len(row_vals) > 2 else ''
-                    vol_val = row_vals[3] if len(row_vals) > 3 else 'NORMAL'
-                    rating_val = row_vals[4] if len(row_vals) > 4 else '1.5 STAR ★½☆☆☆'
+                    time_val = ''
+                    vol_val = 'NORMAL'
+                    rating_val = ''
 
-                    tm = re.search(r'(\d{1,2})[:\.](\d{2})\s*(AM|PM|am|pm)?', time_val)
-                    if tm:
-                        hr = int(tm[1])
-                        mn = int(tm[2])
-                        ampm = tm[3].upper() if tm[3] else ('PM' if 'PM' in time_val.upper() else 'AM')
-                        if ampm == 'PM' and hr < 12: hr += 12
-                        if ampm == 'AM' and hr == 12: hr = 0
+                    # Smart scan across row cells for time and star rating
+                    for idx, cell in enumerate(row_vals[1:], start=1):
+                        cell_clean = cell.strip()
+                        if not time_val and re.search(r'(\d{1,2})[:\.](\d{2})', cell_clean):
+                            time_val = cell_clean
+                        elif cell_clean in ['NORMAL', 'HIGH', 'LOW', 'VOLATILE', 'EXTREME']:
+                            vol_val = cell_clean
+                        elif any(k in cell_clean.upper() for k in ['STAR', 'MASTER', 'MAJOR', '★', '☆', '4.0', '3.5', '3.0', '2.5', '2.0', '1.5', '1.0']):
+                            rating_val = cell_clean
 
-                        period = "PM" if hr >= 12 else "AM"
-                        hr12 = hr % 12
-                        hr12 = 12 if hr12 == 0 else hr12
-                        time_formatted = f"{hr12:02d}:{mn:02d} {period}"
+                    if time_val:
+                        tm = re.search(r'(\d{1,2})[:\.](\d{2})\s*(AM|PM|am|pm)?', time_val)
+                        if tm:
+                            hr = int(tm[1])
+                            mn = int(tm[2])
+                            ampm = tm[3].upper() if tm[3] else ('PM' if 'PM' in time_val.upper() else 'AM')
+                            if ampm == 'PM' and hr < 12: hr += 12
+                            if ampm == 'AM' and hr == 12: hr = 0
 
-                        is_master = "4.0" in rating_val or "MASTER" in rating_val.upper()
-                        is_major = "2.5" in rating_val or "MAJOR" in rating_val.upper()
-                        is_med = "2.0" in rating_val
+                            period = "PM" if hr >= 12 else "AM"
+                            hr12 = hr % 12
+                            hr12 = 12 if hr12 == 0 else hr12
+                            time_formatted = f"{hr12:02d}:{mn:02d} {period}"
 
-                        if is_master:
-                            rating_str = "4.0 STAR ★★★★☆ (MASTER)"
-                            score_val = 4.5
-                        elif is_major:
-                            rating_str = "2.5 STAR ★★½☆☆"
-                            score_val = 3.0
-                        elif is_med:
-                            rating_str = "2.0 STAR ★★☆☆☆"
-                            score_val = 2.5
-                        else:
-                            rating_str = "1.5 STAR ★½☆☆☆"
-                            score_val = 2.0
+                            # Dynamic rating extraction from Excel cell text
+                            txt_check = (rating_val + " " + row_text).upper()
+                            is_master = any(x in txt_check for x in ["4.0", "MASTER", "4 STAR", "7.0", "★★★★"])
+                            is_major = any(x in txt_check for x in ["3.0", "2.5", "MAJOR", "3 STAR", "★★½", "★★★"])
+                            is_med = any(x in txt_check for x in ["2.0", "2 STAR"])
 
-                        slot_obj = {
-                            "formatted": time_formatted,
-                            "time_str": time_formatted,
-                            "hour": hr,
-                            "minute": mn,
-                            "rating": rating_str,
-                            "score": score_val,
-                            "is_master": is_master
-                        }
+                            if is_master:
+                                rating_str = "4.0 STAR ★★★★☆ (MASTER)"
+                                score_val = 4.5
+                            elif is_major:
+                                rating_str = "2.5 STAR ★★½☆☆"
+                                score_val = 3.0
+                            elif is_med:
+                                rating_str = "2.0 STAR ★★☆☆☆"
+                                score_val = 2.5
+                            else:
+                                rating_str = "1.5 STAR ★½☆☆☆"
+                                score_val = 2.0
 
-                        if 'NIFTY' in sym or 'NIFTY' in ws.title.upper():
-                            n_slots_raw.append((slot_obj, vol_val))
-                        elif 'GOLD' in sym or 'GOLD' in ws.title.upper() or 'XAUUSD' in sym:
-                            g_slots_raw.append((slot_obj, vol_val))
+                            slot_obj = {
+                                "formatted": time_formatted,
+                                "time_str": time_formatted,
+                                "hour": hr,
+                                "minute": mn,
+                                "rating": rating_str,
+                                "score": score_val,
+                                "is_master": is_master
+                            }
+
+                            if 'NIFTY' in sym or 'NIFTY' in ws.title.upper():
+                                n_slots_raw.append((slot_obj, vol_val))
+                            elif 'GOLD' in sym or 'GOLD' in ws.title.upper() or 'XAUUSD' in sym:
+                                g_slots_raw.append((slot_obj, vol_val))
 
         if n_slots_raw:
             n_slots = [item[0] for item in n_slots_raw]
@@ -1304,47 +1411,51 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
         def parse_slots(text):
             if not text or not text.strip():
                 return []
-            matches = re.findall(r'(\d{1,2})[:\.](\d{2})\s*(AM|PM|am|pm)?', text)
+            lines = text.strip().split('\n')
             slots = []
-            for m in matches:
-                hr = int(m[0])
-                mn = int(m[1])
-                ampm = m[2].upper() if m[2] else ''
-                if ampm == 'PM' and hr < 12: hr += 12
-                if ampm == 'AM' and hr == 12: hr = 0
-                
-                period = "PM" if hr >= 12 else "AM"
-                hr12 = hr % 12
-                hr12 = 12 if hr12 == 0 else hr12
-                time_val = f"{hr12:02d}:{mn:02d} {period}"
-                
-                # Check exact Master & Major slots
-                is_master = (hr12 == 10 and mn == 9) or (hr12 == 1 and mn == 54) or (hr12 == 3 and mn == 14) or (hr12 == 3 and mn == 15) or (hr12 == 9 and mn == 10 and period == 'AM') or (hr12 == 8 and mn == 45 and period == 'PM')
-                is_major = (hr12 == 1 and mn == 32) or (hr12 == 7 and mn == 40) or (hr12 == 7 and mn == 20)
-                is_med = (hr12 == 11 and mn == 10) or (hr12 == 8 and mn == 30) or (hr12 == 4 and mn == 55) or (hr12 == 8 and mn == 10)
-                
-                if is_master:
-                    rating_str = "4.0 STAR ★★★★☆ (MASTER)"
-                    score_val = 4.5
-                elif is_major:
-                    rating_str = "2.5 STAR ★★½☆☆"
-                    score_val = 3.0
-                elif is_med:
-                    rating_str = "2.0 STAR ★★☆☆☆"
-                    score_val = 2.5
-                else:
-                    rating_str = "1.5 STAR ★½☆☆☆"
-                    score_val = 2.0
-                
-                slots.append({
-                    "formatted": time_val,
-                    "time_str": time_val,
-                    "hour": hr,
-                    "minute": mn,
-                    "rating": rating_str,
-                    "score": score_val,
-                    "is_master": is_master
-                })
+            for line in lines:
+                line_str = line.strip()
+                if not line_str: continue
+                tm = re.search(r'(\d{1,2})[:\.](\d{2})\s*(AM|PM|am|pm)?', line_str)
+                if tm:
+                    hr = int(tm[1])
+                    mn = int(tm[2])
+                    ampm = tm[3].upper() if tm[3] else ('PM' if 'PM' in line_str.upper() else 'AM')
+                    if ampm == 'PM' and hr < 12: hr += 12
+                    if ampm == 'AM' and hr == 12: hr = 0
+                    
+                    period = "PM" if hr >= 12 else "AM"
+                    hr12 = hr % 12
+                    hr12 = 12 if hr12 == 0 else hr12
+                    time_val = f"{hr12:02d}:{mn:02d} {period}"
+                    
+                    txt_u = line_str.upper()
+                    is_master = any(x in txt_u for x in ["4.0", "MASTER", "4 STAR", "7.0", "★★★★"])
+                    is_major = any(x in txt_u for x in ["3.0", "2.5", "MAJOR", "3 STAR", "★★½", "★★★"])
+                    is_med = any(x in txt_u for x in ["2.0", "2 STAR"])
+
+                    if is_master:
+                        rating_str = "4.0 STAR ★★★★☆ (MASTER)"
+                        score_val = 4.5
+                    elif is_major:
+                        rating_str = "2.5 STAR ★★½☆☆"
+                        score_val = 3.0
+                    elif is_med:
+                        rating_str = "2.0 STAR ★★☆☆☆"
+                        score_val = 2.5
+                    else:
+                        rating_str = "1.5 STAR ★½☆☆☆"
+                        score_val = 2.0
+                    
+                    slots.append({
+                        "formatted": time_val,
+                        "time_str": time_val,
+                        "hour": hr,
+                        "minute": mn,
+                        "rating": rating_str,
+                        "score": score_val,
+                        "is_master": is_master
+                    })
             return slots
 
         # 1. NIFTY PROCESSING
@@ -1353,11 +1464,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
         if nifty_text and nifty_text.strip():
             n_slots = parse_slots(nifty_text)
         elif (nifty_uploaded or os.path.exists(n_raw_path)) and parse_report_from_ocr:
-            meta, ocr_slots = parse_report_from_ocr(n_raw_path, "NIFTY")
-            n_slots = ocr_slots
-            if meta and 'nifty' in data:
-                for k, v in meta.items():
-                    data['nifty'][k] = v
+            try:
+                meta, ocr_slots = parse_report_from_ocr(n_raw_path, "NIFTY")
+                if ocr_slots:
+                    n_slots = ocr_slots
+                if meta and 'nifty' in data:
+                    for k, v in meta.items():
+                        data['nifty'][k] = v
+            except Exception as e:
+                print(f"[OCR Nifty Error] {e}")
 
         if n_slots:
             m_slots = [s for s in n_slots if s['hour'] < 12 or (s['hour'] == 12 and s['minute'] == 0)]
@@ -1372,11 +1487,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
         if gold_text and gold_text.strip():
             g_slots = parse_slots(gold_text)
         elif (gold_uploaded or os.path.exists(g_raw_path)) and parse_report_from_ocr:
-            meta, ocr_slots = parse_report_from_ocr(g_raw_path, "GOLD")
-            g_slots = ocr_slots
-            if meta and 'gold' in data:
-                for k, v in meta.items():
-                    data['gold'][k] = v
+            try:
+                meta, ocr_slots = parse_report_from_ocr(g_raw_path, "GOLD")
+                if ocr_slots:
+                    g_slots = ocr_slots
+                if meta and 'gold' in data:
+                    for k, v in meta.items():
+                        data['gold'][k] = v
+            except Exception as e:
+                print(f"[OCR Gold Error] {e}")
 
         if g_slots:
             asia = [s for s in g_slots if s['hour'] < 12]
@@ -1502,6 +1621,32 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps(res).encode('utf-8'))
                 return
 
+            elif path == '/api/sync_google_sheet':
+                sheet_url = ''
+                if body_bytes:
+                    try:
+                        b_data = json.loads(body_bytes.decode('utf-8'))
+                        sheet_url = str(b_data.get('google_sheet_url', '')).strip()
+                    except Exception:
+                        pass
+                
+                if not sheet_url:
+                    cfg = get_google_sheet_config()
+                    sheet_url = cfg.get('google_sheet_url', '')
+
+                if not sheet_url:
+                    res = {"success": False, "message": "No Google Sheet URL provided or saved."}
+                else:
+                    save_google_sheet_config(sheet_url)
+                    res = db.sync_clients_from_google_sheet_url(sheet_url)
+
+                self.send_response(200)
+                self.send_header('Content-type', 'application/json')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(json.dumps(res).encode('utf-8'))
+                return
+
             # Standard JSON API Endpoints
             body = {}
             if body_bytes:
@@ -1561,6 +1706,7 @@ def start_keep_alive_thread():
 
 if __name__ == '__main__':
     start_keep_alive_thread()
+    start_google_sheet_sync_thread()
     with http.server.ThreadingHTTPServer(("0.0.0.0", PORT), CustomHandler) as httpd:
         print(f"SSL Astro Engine Central DB Server running at http://localhost:{PORT}")
         httpd.serve_forever()
