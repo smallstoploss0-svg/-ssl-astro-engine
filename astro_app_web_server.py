@@ -14,7 +14,7 @@ os.makedirs(REPORTS_DIR, exist_ok=True)
 
 DB_PATH = os.path.join(DB_DIR, "astro_master.db")
 root_db_path = os.path.join(BASE_DIR, "astro_master.db")
-if os.path.exists(root_db_path) and not os.path.exists(DB_PATH):
+if os.path.exists(root_db_path):
     import shutil
     try:
         shutil.copy(root_db_path, DB_PATH)
