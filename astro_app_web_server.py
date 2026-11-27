@@ -1705,7 +1705,7 @@ def start_keep_alive_thread():
     t.start()
 
 if __name__ == '__main__':
-    start_keep_alive_thread()
+    # start_keep_alive_thread() # Disabled to save Neon/Render quota from continuous burning
     start_google_sheet_sync_thread()
     with http.server.ThreadingHTTPServer(("0.0.0.0", PORT), CustomHandler) as httpd:
         print(f"SSL Astro Engine Central DB Server running at http://localhost:{PORT}")
